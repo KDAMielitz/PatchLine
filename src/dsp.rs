@@ -55,9 +55,134 @@ impl Smoother {
     }
 }
 
+/// Largest speed-up or slow-down the drift controller may apply (0.5%).
+pub const MAX_DRIFT: f64 = 0.005;
+
+/// Resampling ratio (input frames consumed per output frame).
+/// `base` is in_rate / out_rate. `fill` and `target` are ring fill levels in
+/// frames. A ring fuller than target means the input is running ahead, so the
+/// output reads slightly faster, and the other way round.
+pub fn drift_ratio(base: f64, fill: f64, target: f64) -> f64 {
+    if target <= 0.0 {
+        return base;
+    }
+    let err = (fill - target) / target;
+    base * (1.0 + (err * 0.01).clamp(-MAX_DRIFT, MAX_DRIFT))
+}
+
+/// Linear-interpolating stereo resampler with a variable ratio.
+/// Allocation-free. Linear interpolation is cheap but not high fidelity
+/// (some aliasing on large rate gaps); fine for voice, upgradeable later.
+pub struct Resampler {
+    pos: f64,
+    prev: (f32, f32),
+    next: (f32, f32),
+}
+
+impl Resampler {
+    pub fn new() -> Self {
+        // pos starts at 1 so the first output pulls two source frames.
+        Self { pos: 1.0, prev: (0.0, 0.0), next: (0.0, 0.0) }
+    }
+
+    /// Produce one output frame. `source` yields the next input frame, or None
+    /// when the input has run dry (state is left intact so the caller can retry).
+    #[inline]
+    pub fn next_frame(
+        &mut self,
+        ratio: f64,
+        source: &mut impl FnMut() -> Option<(f32, f32)>,
+    ) -> Option<(f32, f32)> {
+        while self.pos >= 1.0 {
+            let f = source()?;
+            self.prev = self.next;
+            self.next = f;
+            self.pos -= 1.0;
+        }
+        let t = self.pos as f32;
+        let out = (
+            self.prev.0 + (self.next.0 - self.prev.0) * t,
+            self.prev.1 + (self.next.1 - self.prev.1) * t,
+        );
+        self.pos += ratio;
+        Some(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run(ratio: f64, input: &[f32]) -> Vec<f32> {
+        let mut r = Resampler::new();
+        let mut i = 0;
+        let mut src = || {
+            let v = input.get(i).copied();
+            i += 1;
+            v.map(|s| (s, s))
+        };
+        let mut out = vec![];
+        while let Some((l, _)) = r.next_frame(ratio, &mut src) {
+            out.push(l);
+        }
+        out
+    }
+
+    #[test]
+    fn unity_ratio_is_a_one_frame_delay() {
+        let input: Vec<f32> = (0..50).map(|n| n as f32).collect();
+        let out = run(1.0, &input);
+        assert!(out.len() >= 48);
+        for (k, v) in out.iter().enumerate().skip(2) {
+            assert!((v - (k as f32 - 1.0)).abs() < 1e-4, "k={} v={}", k, v);
+        }
+    }
+
+    #[test]
+    fn output_length_follows_ratio() {
+        let input = vec![0.0f32; 48000];
+        // 48k in -> 44.1k out: ratio = 48000/44100
+        let n = run(48000.0 / 44100.0, &input).len() as f64;
+        assert!((n - 44100.0).abs() < 5.0, "got {}", n);
+        // 44.1k in -> 48k out
+        let input = vec![0.0f32; 44100];
+        let n = run(44100.0 / 48000.0, &input).len() as f64;
+        assert!((n - 48000.0).abs() < 5.0, "got {}", n);
+    }
+
+    #[test]
+    fn resampled_ramp_stays_a_ramp() {
+        // A linear ramp must stay linear after interpolation.
+        let input: Vec<f32> = (0..200).map(|n| n as f32).collect();
+        let out = run(1.5, &input);
+        for w in out.windows(2).skip(2) {
+            assert!(((w[1] - w[0]) - 1.5).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn dry_source_keeps_state() {
+        let mut r = Resampler::new();
+        assert!(r.next_frame(1.0, &mut || None).is_none());
+        let mut n = 0;
+        let mut src = || {
+            n += 1;
+            Some((n as f32, n as f32))
+        };
+        assert!(r.next_frame(1.0, &mut src).is_some());
+    }
+
+    #[test]
+    fn drift_controller_direction_and_limit() {
+        let base = 1.0;
+        assert!(drift_ratio(base, 2000.0, 1000.0) > base); // too full: read faster
+        assert!(drift_ratio(base, 200.0, 1000.0) < base); // too empty: read slower
+        assert_eq!(drift_ratio(base, 1000.0, 1000.0), base);
+        // never beyond the limit, even when wildly off
+        assert!(drift_ratio(base, 1e9, 1000.0) <= base * (1.0 + MAX_DRIFT) + 1e-12);
+        assert!(drift_ratio(base, 0.0, 1000.0) >= base * (1.0 - MAX_DRIFT) - 1e-12);
+        assert_eq!(drift_ratio(base, 5.0, 0.0), base);
+    }
 
     #[test]
     fn db_conversion() {

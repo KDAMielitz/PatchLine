@@ -129,7 +129,14 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.heading("PatchLine");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let text = if self.running { "Audio running" } else { "Pick an input and an output to start" };
+                    let text = match (self.running, self.engine.rates()) {
+                        (true, Some((i, o))) if i != o => {
+                            format!("Audio running: input {} Hz resampled to {} Hz", i, o)
+                        }
+                        (true, Some((_, o))) => format!("Audio running at {} Hz", o),
+                        (true, None) => "Audio running".to_string(),
+                        _ => "Pick an input and an output to start".to_string(),
+                    };
                     ui.label(RichText::new(text).color(theme::TEXT_MUTED));
                 });
             });

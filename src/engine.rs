@@ -5,8 +5,8 @@
 //! or log. Control values travel through atomics.
 //!
 //! Known limits of this slice (tracked in build-log.md):
-//! - input and output must run at the same sample rate (no resampler yet)
-//! - no clock-drift correction between the two devices
+//! - input is resampled to the output rate with linear interpolation, and the
+//!   ratio is nudged (max 0.5%) from the ring fill level to absorb clock drift
 //! - f32 sample format only
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -19,7 +19,7 @@ use cpal::{Device, SampleFormat, SampleRate, StreamConfig};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 
-use crate::dsp::{db_to_lin, frame_to_stereo, stereo_to_frame, Smoother};
+use crate::dsp::{db_to_lin, drift_ratio, frame_to_stereo, stereo_to_frame, Resampler, Smoother};
 
 #[derive(Clone)]
 pub struct DeviceInfo {
@@ -38,12 +38,16 @@ struct Shared {
     gain_db: AtomicU32, // f32 bits
     mute: AtomicBool,
     peak: AtomicU32, // f32 bits, peak since last read
+    in_rate: AtomicU32,
+    out_rate: AtomicU32,
     error: Mutex<Option<String>>,
 }
 
 impl Shared {
     fn new() -> Self {
         Self {
+            in_rate: AtomicU32::new(0),
+            out_rate: AtomicU32::new(0),
             gain_db: AtomicU32::new(0f32.to_bits()),
             mute: AtomicBool::new(false),
             peak: AtomicU32::new(0f32.to_bits()),
@@ -120,6 +124,8 @@ impl Engine {
             let _ = r.stop.send(());
             let _ = r.join.join();
         }
+        self.shared.in_rate.store(0, Ordering::Relaxed);
+        self.shared.out_rate.store(0, Ordering::Relaxed);
     }
 
     pub fn set_gain_db(&self, db: f32) {
@@ -128,6 +134,12 @@ impl Engine {
 
     pub fn set_mute(&self, mute: bool) {
         self.shared.mute.store(mute, Ordering::Relaxed);
+    }
+
+    /// (input Hz, output Hz) of the running streams, or None when stopped.
+    pub fn rates(&self) -> Option<(u32, u32)> {
+        let (i, o) = (self.shared.in_rate.load(Ordering::Relaxed), self.shared.out_rate.load(Ordering::Relaxed));
+        if i == 0 || o == 0 { None } else { Some((i, o)) }
     }
 
     /// Peak since the last call. An Err means a stream failed (e.g. device unplugged).
@@ -171,22 +183,23 @@ fn build_streams(
         .ok_or_else(|| format!("Output device \"{}\" was not found.", output_id))?;
 
     // The output's default rate is the master clock (like A1 in the original).
-    let out_default = out_dev.default_output_config().map_err(|e| e.to_string())?;
-    let rate = out_default.sample_rate().0;
-    let out_cfg = config_at_rate(&out_dev, rate, false)?;
-    let in_cfg = config_at_rate(&in_dev, rate, true).map_err(|_| {
-        format!(
-            "The input cannot run at the output's {} Hz. Set both devices to the same sample rate in Windows sound settings.",
-            rate
-        )
-    })?;
+    // The input runs at its own default rate and is resampled to the master.
+    let out_rate = out_dev.default_output_config().map_err(|e| e.to_string())?.sample_rate().0;
+    let in_rate = in_dev.default_input_config().map_err(|e| e.to_string())?.sample_rate().0;
+    let out_cfg = config_at_rate(&out_dev, out_rate, false)?;
+    let in_cfg = config_at_rate(&in_dev, in_rate, true)?;
+    shared.in_rate.store(in_rate, Ordering::Relaxed);
+    shared.out_rate.store(out_rate, Ordering::Relaxed);
 
     let in_ch = in_cfg.channels as usize;
     let out_ch = out_cfg.channels as usize;
 
-    // Ring carries interleaved stereo frames. 250 ms of room, ~30 ms prefill.
-    let capacity = (rate as usize / 4) * 2;
-    let prefill = (rate as usize / 33) * 2;
+    // Ring carries interleaved stereo frames at the INPUT rate.
+    // 250 ms of room, ~30 ms target fill.
+    let capacity = (in_rate as usize / 4) * 2;
+    let target_frames = (in_rate / 33) as f64;
+    let prefill = target_frames as usize * 2;
+    let base_ratio = in_rate as f64 / out_rate as f64;
     let (mut prod, mut cons) = HeapRb::<f32>::new(capacity).split();
 
     let in_shared = Arc::clone(&shared);
@@ -220,22 +233,37 @@ fn build_streams(
 
     let output_err = Arc::clone(&shared);
     let mut primed = false;
+    let mut resampler = Resampler::new();
+    let mut fill_avg = target_frames;
     let output = out_dev
         .build_output_stream(
             &out_cfg,
             move |data: &mut [f32], _| {
+                let fill = (cons.occupied_len() / 2) as f64;
                 if !primed && cons.occupied_len() >= prefill {
                     primed = true;
+                    fill_avg = fill;
                 }
-                for frame in data.chunks_mut(out_ch) {
+                // Smooth the fill level so the ratio does not jitter per callback.
+                fill_avg += (fill - fill_avg) * 0.05;
+                let ratio = drift_ratio(base_ratio, fill_avg, target_frames);
+                let mut source = || {
                     let mut pair = [0f32; 2];
+                    if cons.pop_slice(&mut pair) == 2 {
+                        Some((pair[0], pair[1]))
+                    } else {
+                        None
+                    }
+                };
+                for frame in data.chunks_mut(out_ch) {
+                    let mut pair = (0.0, 0.0);
                     if primed {
-                        if cons.pop_slice(&mut pair) < 2 {
-                            primed = false; // underrun: rebuffer
-                            pair = [0.0, 0.0];
+                        match resampler.next_frame(ratio, &mut source) {
+                            Some(p) => pair = p,
+                            None => primed = false, // underrun: rebuffer
                         }
                     }
-                    stereo_to_frame(pair[0], pair[1], frame);
+                    stereo_to_frame(pair.0, pair.1, frame);
                 }
             },
             move |e| {
