@@ -1,0 +1,41 @@
+feature,area,priority,original,clone,notes
+5 hardware input strips with device picker,inputs,must,yes,partial,strip 1 live only; 2-5 are placeholders
+3 virtual input strips,inputs,must,yes,no,needs a virtual device
+Gain fader per strip,strips,must,yes,partial,strip 1 only
+Mute / Solo / Mono per strip,strips,must,yes,partial,mute on strip 1 only
+Peak level meters,strips,must,yes,partial,strip 1 only
+Route button per strip to A1-A5 and B1-B3,routing,must,yes,no,
+5 hardware output buses A1-A5 with device picker,outputs,must,yes,partial,A1 only
+3 virtual buses B1-B3,outputs,must,yes,no,needs a virtual device
+Bus gain / mute / mono,buses,must,yes,no,
+WASAPI/WDM/MME driver support,drivers,must,yes,no,
+Sample rate and buffer settings,system,must,yes,no,
+Save and load mixer state,system,should,guess,no,verify in manual
+Internal clock without hardware,system,should,yes,no,
+6-band parametric EQ per strip,processing,should,yes,no,
+Compressor,processing,should,yes,no,
+Noise gate,processing,should,yes,no,
+Denoiser,processing,should,yes,no,
+Pan / 3D panning,processing,should,yes,no,
+Bus master parametric EQ,processing,should,yes,no,
+Physical output sync delay,system,should,yes,no,
+Strip limiter and bus limiter,processing,should,yes,no,
+MIDI learn for faders/mute/solo,control,could,yes,no,
+ASIO on A1,drivers,could,yes,no,
+Virtual ASIO ports,drivers,could,yes,no,
+Internal reverb/delay send FX,processing,could,yes,no,build own DSP
+External FX send/return,processing,could,yes,no,
+Mix-down 5.1/7.1 to stereo,buses,could,yes,no,
+Signed virtual audio driver,drivers,skip,yes,skip,driver signing; use VB-Cable or similar
+JustVerb 3 / C5 FX,processing,skip,yes,skip,VB-Audio's own DSP
+VBAN network audio,network,skip,yes,skip,deferred slice
+Macro Buttons,control,skip,yes,skip,deferred slice
+Patch-Composite / Matrix,extras,skip,yes,skip,deferred slice
+Rename strips,strips,should,yes,no,seen in screenshots
+Per-app volume and mute list on virtual strips,strips,should,yes,no,needs Windows per-app session API
+Strip device label with sample rate and buffer,strips,could,yes,no,
+Intellipan voice XY pad,processing,could,yes,no,
+Special FX panel (reverb and delay) with editor window,processing,could,yes,no,own reverb
+Bus modes (normal / up-mix / stereo repeat),buses,could,yes,no,
+SEL button and master section layout,buses,should,yes,no,
+Cassette player / recorder,extras,could,yes,no,
