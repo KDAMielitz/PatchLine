@@ -94,3 +94,30 @@ No webhooks, no cron jobs, no outbound network. Only official public OS audio AP
 4. **Could-haves**: MIDI learn (S08), ASIO on A1, virtual ASIO, FX sends, mix-down.
 5. **Later slices**: VBAN, macro buttons, recorder, patch/composite, own driver.
 6. **Later**: improvements based on what users of similar mixers complain about, if this ever ships publicly.
+
+## Code layout for the next build phase: group by feature
+
+Organise `src/` by feature, so everything for one feature (types, logic, UI, tests) sits together, with only a few small shared folders. The current flat files (`dsp.rs`, `engine.rs`, `meter.rs`, `theme.rs`, `ui.rs`) get moved into this shape when the next phase starts. Use modules and `mod.rs` files instead of one big file per layer.
+
+```
+src/
+  main.rs
+  app.rs              window setup and top-level wiring only
+  audio/              devices, streams, ring buffers, clock/resampling, the engine thread
+  mixer/              strips, buses, the routing matrix, mute/solo/mono
+  processing/         per-strip and per-bus DSP: eq, compressor, gate, denoiser, limiter
+  fx/                 shared reverb and delay, send/return
+  recorder/           player and recorder
+  midi/               MIDI learn and mappings
+  presets/            save/load mixer state (SQLite, see schema.sql)
+  settings/           sample rate, buffer, sync delay, app options
+  ui/                 one sub-folder per feature screen (strip, master, devices, reverb_editor, ...)
+    theme.rs          design tokens, the only place with colour values
+  util/               small shared helpers (dB maths, meter maths, smoothing)
+```
+
+Rules:
+- A feature folder owns its data types, its logic, its unit tests and its UI widgets. Other features use it only through its public functions.
+- Group files that belong together, even if there are only two or three of them. Do not create a folder for a single small file.
+- Shared code goes in `util/` only when two or more features need it.
+- The audio thread code stays free of UI types, and UI code never touches ring buffers directly.
